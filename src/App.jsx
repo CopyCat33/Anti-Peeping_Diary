@@ -133,10 +133,15 @@ export default function App() {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS)
   const [selectedId, setSelectedId] = useState(null)
   const [expanded, setExpanded] = useState(() => new Set())
+  const [dragId, setDragId] = useState(null)
+  const [dropTarget, setDropTarget] = useState(null) // { id, pos: 'before'|'after'|'inside' }
   const [unlocked, setUnlocked] = useState(false)
   const [hasPassword, setHasPassword] = useState(false)
   const [modal, setModal] = useState(null)
   const [missingFonts, setMissingFonts] = useState([])
+  const [storageInfo, setStorageInfo] = useState(null)
+  const [storageTarget, setStorageTarget] = useState('')
+  const [storageBusy, setStorageBusy] = useState(false)
   const [pwd1, setPwd1] = useState('')
   const [pwd2, setPwd2] = useState('')
   const [toast, setToast] = useState('')
@@ -901,6 +906,153 @@ export default function App() {
 
   const childrenOf = (id) => nodes.filter((n) => (n.parentId || null) === id)
 
+  // 判断 ancestorId 是否为 nodeId 的祖先（含自身），用于阻止把节点拖进自己的子树
+  const isAncestorOrSelf = (nodeId, ancestorId) => {
+    if (nodeId === ancestorId) return true
+    const byId = new Map(nodes.map((n) => [n.id, n]))
+    let cur = byId.get(nodeId)
+    const seen = new Set()
+    while (cur && cur.parentId && !seen.has(cur.parentId)) {
+      seen.add(cur.parentId)
+      if (cur.parentId === ancestorId) return true
+      cur = byId.get(cur.parentId)
+    }
+    return false
+  }
+
+  // 拖拽移动节点：pos=before/after 表示与目标同级并排在其前/后；inside 表示成为目标的子节点
+  const moveNode = (dragIdArg, targetId, pos) => {
+    if (!dragIdArg || dragIdArg === targetId) return
+    if (isAncestorOrSelf(targetId, dragIdArg)) return // 不能拖进自己的子树
+    setNodes((prev) => {
+      const drag = prev.find((n) => n.id === dragIdArg)
+      const target = prev.find((n) => n.id === targetId)
+      if (!drag || !target) return prev
+      const newParent = pos === 'inside' ? target.id : (target.parentId || null)
+      // 若目标在 drag 的子树里则跳过（双重保护）
+      if (isAncestorOrSelf(targetId, dragIdArg)) return prev
+      const next = prev.slice()
+      const from = next.findIndex((n) => n.id === dragIdArg)
+      const [moved] = next.splice(from, 1)
+      moved.parentId = newParent
+      let to
+      if (pos === 'inside') {
+        // 成为目标的最后一个子节点：插到目标子树末尾
+        let last = next.findIndex((n) => n.id === targetId)
+        const byId = new Map(next.map((n) => [n.id, n]))
+        const isDesc = (id, anc) => {
+          let c = byId.get(id); const seen = new Set()
+          while (c && c.parentId && !seen.has(c.parentId)) {
+            seen.add(c.parentId)
+            if (c.parentId === anc) return true
+            c = byId.get(c.parentId)
+          }
+          return false
+        }
+        for (let i = 0; i < next.length; i++) {
+          if (next[i].id !== targetId && isDesc(next[i].id, targetId)) last = i
+        }
+        to = last + 1
+      } else {
+        to = next.findIndex((n) => n.id === targetId)
+        if (pos === 'after') to += 1
+      }
+      next.splice(to, 0, moved)
+      return next
+    })
+    if (pos === 'inside') setExpanded((prev) => new Set(prev).add(targetId))
+  }
+
+  // 纯鼠标事件拖拽（HTML5 原生 DnD 在 WebView2/无头环境不触发 dragstart，故弃用）
+  const dragIdRef = useRef(null)
+  const dropTargetRef = useRef(null)
+  const dragStartRef = useRef(null) // { id, x, y, active }
+  const dragHandlersRef = useRef({})
+  dragHandlersRef.current = { moveNode, isAncestorOrSelf }
+
+  const onTreeRowMouseDown = (e, id) => {
+    if (e.button !== 0) return
+    if (e.target.closest?.('button, input')) return // 按钮/输入框不触发拖拽
+    if (renamingId === id) return
+    dragStartRef.current = { id, x: e.clientX, y: e.clientY, active: false }
+  }
+
+  useEffect(() => {
+    const onMove = (e) => {
+      const st = dragStartRef.current
+      if (!st) return
+      const dist = Math.abs(e.clientX - st.x) + Math.abs(e.clientY - st.y)
+      if (!st.active) {
+        if (dist < 5) return // 阈值：避免普通点击误触发
+        st.active = true
+        dragIdRef.current = st.id
+        setDragId(st.id)
+      }
+      e.preventDefault()
+      const el = document.elementFromPoint(e.clientX, e.clientY)
+      const row = el?.closest?.('.tree-row')
+      const { isAncestorOrSelf: checkAncestor } = dragHandlersRef.current
+      if (!row || !row.dataset.nodeId) {
+        // 落在树容器空白处 → 顶级
+        if (el?.closest?.('.tree')) {
+          if (!dropTargetRef.current || dropTargetRef.current.pos !== 'root') {
+            dropTargetRef.current = { id: '__root__', pos: 'root' }
+            setDropTarget(dropTargetRef.current)
+          }
+        } else {
+          dropTargetRef.current = null
+          setDropTarget(null)
+        }
+        return
+      }
+      const id = row.dataset.nodeId
+      if (id === st.id || checkAncestor(id, st.id)) {
+        dropTargetRef.current = null
+        setDropTarget(null)
+        return
+      }
+      const r = row.getBoundingClientRect()
+      const rel = (e.clientY - r.top) / r.height
+      const pos = rel < 0.28 ? 'before' : rel > 0.72 ? 'after' : 'inside'
+      const changed = !dropTargetRef.current || dropTargetRef.current.id !== id || dropTargetRef.current.pos !== pos
+      if (changed) {
+        dropTargetRef.current = { id, pos }
+        setDropTarget(dropTargetRef.current)
+      }
+    }
+    const onUp = () => {
+      const st = dragStartRef.current
+      dragStartRef.current = null
+      if (!st || !st.active) return // 普通点击，交给 onClick 处理
+      const dt = dropTargetRef.current
+      if (dt) {
+        if (dt.pos === 'root') {
+          setNodes((prev) => {
+            const from = prev.findIndex((n) => n.id === st.id)
+            if (from < 0) return prev
+            const next = prev.slice()
+            const [moved] = next.splice(from, 1)
+            moved.parentId = null
+            next.push(moved)
+            return next
+          })
+        } else {
+          dragHandlersRef.current.moveNode(st.id, dt.id, dt.pos)
+        }
+      }
+      dragIdRef.current = null
+      dropTargetRef.current = null
+      setDragId(null)
+      setDropTarget(null)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [])
+
   const addNode = (parentId = null) => {
     const node = { id: uid(), title: parentId ? '新子类别' : '新分类', parentId, content: '<div><br></div>' }
     setNodes((prev) => [...prev, node])
@@ -932,8 +1084,10 @@ export default function App() {
       return (
         <div key={node.id} className="tree-branch">
           <div
-            className={`tree-row ${selectedId === node.id ? 'active' : ''}`}
+            className={`tree-row ${selectedId === node.id ? 'active' : ''} ${dragId === node.id ? 'dragging' : ''} ${dropTarget?.id === node.id ? 'drop-' + dropTarget.pos : ''}`}
             style={{ paddingLeft: 8 + depth * 16 }}
+            data-node-id={node.id}
+            onMouseDown={(e) => onTreeRowMouseDown(e, node.id)}
             onClick={() => setSelectedId(node.id)}
             onDoubleClick={() => setRenamingId(node.id)}
           >
@@ -1018,6 +1172,58 @@ export default function App() {
 
   const changePassword = () => { setPwd1(''); setPwd2(''); setModal('set') }
 
+  /* ---------- 存储位置 ---------- */
+  const openStorageModal = async () => {
+    setMenuOpen(false)
+    setStorageBusy(true)
+    try {
+      const info = await invoke('get_storage_info')
+      setStorageInfo(info)
+      setStorageTarget('')
+      setModal('storage')
+    } catch (e) {
+      notify(`读取存储信息失败：${e}`)
+    } finally {
+      setStorageBusy(false)
+    }
+  }
+
+  const pickStorageFolder = async () => {
+    try {
+      const dir = await invoke('pick_storage_folder')
+      if (dir) setStorageTarget(dir)
+    } catch (e) {
+      notify(`选择文件夹失败：${e}`)
+    }
+  }
+
+  const formatBytes = (n) => {
+    if (!n) return '0 B'
+    if (n < 1024) return `${n} B`
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+    return `${(n / 1024 / 1024).toFixed(2)} MB`
+  }
+
+  const applyStorageChange = async (reset = false) => {
+    if (!reset && !storageTarget.trim()) return notify('请先选择目标文件夹')
+    setStorageBusy(true)
+    // 迁移前先把当前正在编辑的内容落盘，避免丢失
+    try { await invoke('save_state', { nodes, settings }) } catch (_) {}
+    try {
+      const path = reset
+        ? await invoke('reset_storage_location')
+        : await invoke('change_storage_location', { newDir: storageTarget.trim() })
+      const info = await invoke('get_storage_info')
+      setStorageInfo(info)
+      setStorageTarget('')
+      notify(reset ? `已恢复默认位置：${path}` : `日记数据已迁移到：${path}`)
+    } catch (e) {
+      notify(`迁移失败：${e}`)
+    } finally {
+      setStorageBusy(false)
+    }
+  }
+
   const togglePlainView = () => {
     if (!unlocked) { setModal('unlock'); return notify('阅览原文需要密码') }
     setSettings((s) => ({ ...s, plainView: !s.plainView }))
@@ -1037,6 +1243,7 @@ export default function App() {
               <button onClick={() => exportDiary('md')}>导出为 Markdown</button>
               <button onClick={() => exportDiary('pdf')}>导出为 PDF</button>
               <button onClick={changePassword}>{hasPassword ? '修改密码' : '设置密码'}</button>
+              <button onClick={openStorageModal}>存储位置…</button>
               <button onClick={() => { if (unlocked) setUnlocked(false); else setModal('unlock') }}>
                 {unlocked ? '锁定应用' : '解锁应用'}
               </button>
@@ -1127,7 +1334,7 @@ export default function App() {
             <span>目录</span>
             <button title="新建顶层分类" onClick={() => addNode(null)}>＋</button>
           </div>
-          <div className="tree">{roots.length ? renderTree(null, 0) : <div className="empty-hint">暂无分类，点击 ＋ 新建</div>}</div>
+          <div className={`tree ${dropTarget?.pos === 'root' ? 'drop-root' : ''}`}>{roots.length ? renderTree(null, 0) : <div className="empty-hint">暂无分类，点击 ＋ 新建</div>}</div>
           <div className="sidebar-foot">
             <button onClick={() => setModal(unlocked ? 'set' : 'unlock')}>{unlocked ? '修改密码' : '输入密码'}</button>
           </div>
@@ -1168,7 +1375,39 @@ export default function App() {
 
       {toast && <div className="toast">{toast}</div>}
 
-      {modal === 'fonts' ? (
+      {modal === 'storage' ? (
+        <div className="modal-mask">
+          <div className="modal storage-modal">
+            <h3>日记存储位置</h3>
+            <p className="modal-hint">所有日记数据保存在单个文件中，可迁移到任意文件夹（如 U 盘、网盘同步目录）。迁移会连同现有日记一起搬过去。</p>
+            {storageInfo && (
+              <div className="storage-current">
+                <div className="storage-row"><span>当前位置</span><code>{storageInfo.currentPath}</code></div>
+                <div className="storage-row"><span>数据大小</span><code>{formatBytes(storageInfo.fileSize)}</code></div>
+                <div className="storage-row"><span>状态</span><code>{storageInfo.isCustom ? '自定义位置' : '默认位置'}</code></div>
+              </div>
+            )}
+            <label className="storage-label">目标文件夹</label>
+            <div className="storage-input-row">
+              <input
+                placeholder="选择或输入目标文件夹路径"
+                value={storageTarget}
+                onChange={(e) => setStorageTarget(e.target.value)}
+              />
+              <button onClick={pickStorageFolder}>浏览…</button>
+            </div>
+            <div className="modal-actions">
+              <button onClick={() => setModal(null)} disabled={storageBusy}>关闭</button>
+              {storageInfo?.isCustom && (
+                <button onClick={() => applyStorageChange(true)} disabled={storageBusy}>恢复默认位置</button>
+              )}
+              <button className="primary" onClick={() => applyStorageChange(false)} disabled={storageBusy || !storageTarget.trim()}>
+                {storageBusy ? '迁移中…' : '迁移到此位置'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : modal === 'fonts' ? (
         <div className="modal-mask">
           <div className="modal">
             <h3>字体文件缺失</h3>

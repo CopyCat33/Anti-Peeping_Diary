@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use tauri::{Manager, State};
 
 // Windows 原生「另存为」对话框（通过 comdlg32.dll，无需额外 crate）
@@ -45,8 +46,61 @@ mod save_dialog {
         fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
+    // 文件夹选择对话框（SHBrowseForFolderW）
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: *mut c_void,
+        pidl_root: *mut c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *mut c_void,
+        l_param: isize,
+        i_image: i32,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    /// 弹出文件夹选择对话框，返回所选目录路径；取消返回 None。
+    pub fn pick_folder_dialog() -> Option<String> {
+        const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+        const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+        const BIF_EDITBOX: u32 = 0x0000_0010;
+        let mut display = vec![0u16; 260];
+        let title = to_wide("选择日记存储文件夹");
+        let mut bi = BrowseInfoW {
+            hwnd_owner: std::ptr::null_mut(),
+            pidl_root: std::ptr::null_mut(),
+            psz_display_name: display.as_mut_ptr(),
+            lpsz_title: title.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+            lpfn: std::ptr::null_mut(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = vec![0u16; 1024];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+        unsafe { CoTaskMemFree(pidl) };
+        if ok == 0 {
+            return None;
+        }
+        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        Some(OsString::from_wide(&path_buf[..len]).to_string_lossy().into_owned())
     }
 
     /// 弹出另存为对话框。返回用户选择的完整文件路径；用户取消返回 None。
@@ -139,9 +193,56 @@ struct AppState {
     machine_id: Option<String>,
 }
 
-struct StateFile(PathBuf);
+struct StateFile(Mutex<PathBuf>);
 
+// 固定配置文件：记录用户自定义的数据文件路径（位置本身不随数据迁移）
+fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录: {}", e))?;
+    Ok(dir.join("storage-config.json"))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageConfig {
+    state_path: Option<String>,
+    #[serde(default)]
+    is_new_machine: Option<bool>,
+}
+
+fn read_storage_config(app: &tauri::AppHandle) -> StorageConfig {
+    let path = match config_path(app) {
+        Ok(p) => p,
+        Err(_) => return StorageConfig::default(),
+    };
+    if !path.exists() {
+        return StorageConfig::default();
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn write_storage_config(app: &tauri::AppHandle, cfg: &StorageConfig) -> Result<(), String> {
+    let path = config_path(app)?;
+    fs::write(&path, serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("写入存储配置失败: {}", e))
+}
+
+// 解析实际数据文件位置：优先用配置里的自定义路径（若文件仍可达），否则用默认目录
 fn state_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let cfg = read_storage_config(app);
+    if let Some(custom) = cfg.state_path {
+        let p = PathBuf::from(&custom);
+        // 自定义路径的父目录存在或可创建即视为有效
+        if p.parent().map(|d| d.is_dir()).unwrap_or(false) {
+            return Ok(p);
+        }
+    }
     let dir = app
         .path()
         .app_data_dir()
@@ -152,10 +253,11 @@ fn state_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 #[tauri::command]
 fn load_state(state_file: State<StateFile>) -> Result<AppState, String> {
-    if !state_file.0.exists() {
+    let path = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    if !path.exists() {
         return Ok(AppState::default());
     }
-    let text = fs::read_to_string(&state_file.0).map_err(|e| e.to_string())?;
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("数据文件损坏: {}", e))
 }
 
@@ -166,15 +268,16 @@ fn save_state(
     settings: Settings,
     state_file: State<StateFile>,
 ) -> Result<(), String> {
-    let mut state: AppState = if state_file.0.exists() {
-        let text = fs::read_to_string(&state_file.0).unwrap_or_default();
+    let path = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    let mut state: AppState = if path.exists() {
+        let text = fs::read_to_string(&path).unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
     } else {
         AppState::default()
     };
     state.nodes = nodes;
     state.settings = settings;
-    fs::write(&state_file.0, serde_json::to_string_pretty(&state).unwrap())
+    fs::write(&path, serde_json::to_string_pretty(&state).unwrap())
         .map_err(|e| e.to_string())?;
     let _ = app;
     Ok(())
@@ -188,10 +291,11 @@ fn digest(salt: &str, password: &str) -> String {
 
 #[tauri::command]
 fn has_password(state_file: State<StateFile>) -> Result<bool, String> {
-    if !state_file.0.exists() {
+    let path = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    if !path.exists() {
         return Ok(false);
     }
-    let text = fs::read_to_string(&state_file.0).unwrap_or_default();
+    let text = fs::read_to_string(&path).unwrap_or_default();
     let state: AppState = serde_json::from_str(&text).unwrap_or_default();
     Ok(state.password_hash.is_some())
 }
@@ -201,8 +305,9 @@ fn set_password(password: String, state_file: State<StateFile>) -> Result<(), St
     if password.is_empty() {
         return Err("密码不能为空".to_string());
     }
-    let mut state: AppState = if state_file.0.exists() {
-        let text = fs::read_to_string(&state_file.0).unwrap_or_default();
+    let path = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    let mut state: AppState = if path.exists() {
+        let text = fs::read_to_string(&path).unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
     } else {
         AppState::default()
@@ -210,7 +315,7 @@ fn set_password(password: String, state_file: State<StateFile>) -> Result<(), St
     let salt = format!("{:x}", rand::thread_rng().gen::<u64>());
     state.password_hash = Some(format!("{}${}", salt, digest(&salt, &password)));
     fs::write(
-        &state_file.0,
+        &path,
         serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
@@ -219,10 +324,11 @@ fn set_password(password: String, state_file: State<StateFile>) -> Result<(), St
 
 #[tauri::command]
 fn verify_password(password: String, state_file: State<StateFile>) -> Result<bool, String> {
-    if !state_file.0.exists() {
+    let path = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    if !path.exists() {
         return Ok(false);
     }
-    let text = fs::read_to_string(&state_file.0).unwrap_or_default();
+    let text = fs::read_to_string(&path).unwrap_or_default();
     let state: AppState = serde_json::from_str(&text).unwrap_or_default();
     match state.password_hash {
         Some(stored) => {
@@ -331,13 +437,14 @@ fn install_font_for_user(src: &Path, name: &str) -> Result<(), String> {
 #[tauri::command]
 fn check_startup(state_file: State<StateFile>) -> Result<StartupCheck, String> {
     let mid = machine_id();
-    let mut state = read_state(&state_file.0);
+    let path = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    let mut state = read_state(&path);
     let old = state.machine_id.clone();
 
     // 首次运行：记录机器码为基准，不视为新电脑，不改密码
     if old.is_none() {
         state.machine_id = Some(mid);
-        write_state(&state_file.0, &state)?;
+        write_state(&path, &state)?;
         return Ok(StartupCheck {
             is_new_machine: false,
             fonts_installed: vec![],
@@ -387,7 +494,7 @@ fn check_startup(state_file: State<StateFile>) -> Result<StartupCheck, String> {
     let message = if password_reset {
         state.password_hash = None;
         state.machine_id = Some(mid);
-        write_state(&state_file.0, &state)?;
+        write_state(&path, &state)?;
         "新电脑：字体就绪，密码已重置".to_string()
     } else {
         "新电脑：字体文件缺失".to_string()
@@ -400,6 +507,147 @@ fn check_startup(state_file: State<StateFile>) -> Result<StartupCheck, String> {
         password_reset,
         message,
     })
+}
+
+/* ---------- 存储位置管理 ---------- */
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageInfo {
+    current_path: String,
+    current_dir: String,
+    default_path: String,
+    is_custom: bool,
+    is_new_machine: bool,
+    file_exists: bool,
+    file_size: u64,
+}
+
+// 默认数据文件路径（不受自定义配置影响）
+fn default_state_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录: {}", e))?;
+    Ok(dir.join("diary-state.json"))
+}
+
+#[tauri::command]
+fn get_storage_info(
+    app: tauri::AppHandle,
+    state_file: State<StateFile>,
+) -> Result<StorageInfo, String> {
+    let current = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    let default = default_state_path(&app)?;
+    let cfg = read_storage_config(&app);
+    let is_custom = cfg.state_path.is_some();
+    Ok(StorageInfo {
+        current_path: current.to_string_lossy().into_owned(),
+        current_dir: current
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        default_path: default.to_string_lossy().into_owned(),
+        is_custom,
+        is_new_machine: cfg.is_new_machine.unwrap_or(false),
+        file_exists: current.is_file(),
+        file_size: fs::metadata(&current).map(|m| m.len()).unwrap_or(0),
+    })
+}
+
+// 弹出文件夹选择对话框
+#[tauri::command]
+fn pick_storage_folder() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        Ok(save_dialog::pick_folder_dialog())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅 Windows 支持文件夹选择".to_string())
+    }
+}
+
+// 修改存储位置：把数据文件迁移到新目录，更新配置与运行时路径
+#[tauri::command]
+fn change_storage_location(
+    app: tauri::AppHandle,
+    new_dir: String,
+    state_file: State<StateFile>,
+) -> Result<String, String> {
+    let dir = PathBuf::from(&new_dir);
+    if dir.as_os_str().is_empty() {
+        return Err("目标目录不能为空".to_string());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建目标目录: {}", e))?;
+    let target = dir.join("diary-state.json");
+
+    let current = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    if target == current {
+        return Ok(current.to_string_lossy().into_owned());
+    }
+    // 若目标文件已存在且不是当前文件，为防数据丢失则拒绝覆盖
+    if target.exists() {
+        return Err(format!(
+            "目标位置已存在 diary-state.json，为避免覆盖数据请先移除或换一个文件夹：{}",
+            target.to_string_lossy()
+        ));
+    }
+
+    // 迁移：复制当前数据文件到新位置（若当前文件不存在则创建空状态）
+    let state = if current.is_file() {
+        let text = fs::read_to_string(&current).map_err(|e| format!("读取当前数据失败: {}", e))?;
+        serde_json::from_str::<AppState>(&text).unwrap_or_default()
+    } else {
+        AppState::default()
+    };
+    write_state(&target, &state)?;
+
+    // 更新配置与运行时路径
+    let mut cfg = read_storage_config(&app);
+    cfg.state_path = Some(target.to_string_lossy().into_owned());
+    cfg.is_new_machine = Some(false); // 用户主动设置，之后按本机处理
+    write_storage_config(&app, &cfg)?;
+    *state_file.0.lock().map_err(|e| e.to_string())? = target.clone();
+
+    // 迁移成功后删除旧位置的数据文件（仅当旧文件在默认目录，避免误删用户其他文件）
+    let default = default_state_path(&app)?;
+    if current.is_file() && current == default && current != target {
+        let _ = fs::remove_file(&current);
+    }
+
+    Ok(target.to_string_lossy().into_owned())
+}
+
+// 恢复默认存储位置
+#[tauri::command]
+fn reset_storage_location(
+    app: tauri::AppHandle,
+    state_file: State<StateFile>,
+) -> Result<String, String> {
+    let default = default_state_path(&app)?;
+    let current = state_file.0.lock().map_err(|e| e.to_string())?.clone();
+    if current != default && current.is_file() {
+        if default.exists() {
+            // 默认位置已有文件：备份后覆盖，避免丢失
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let backup = default.with_extension(format!("json.bak-{}", stamp));
+            let _ = fs::copy(&default, &backup);
+        }
+        let text = fs::read_to_string(&current).map_err(|e| format!("读取当前数据失败: {}", e))?;
+        let state: AppState = serde_json::from_str(&text).unwrap_or_default();
+        write_state(&default, &state)?;
+        let _ = fs::remove_file(&current);
+    }
+    let mut cfg = read_storage_config(&app);
+    cfg.state_path = None;
+    write_storage_config(&app, &cfg)?;
+    *state_file.0.lock().map_err(|e| e.to_string())? = default.clone();
+    Ok(default.to_string_lossy().into_owned())
 }
 
 fn find_executable(names: &[&str]) -> Option<PathBuf> {
@@ -719,7 +967,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let path = state_path(&app.handle())?;
-            app.manage(StateFile(path));
+            app.manage(StateFile(Mutex::new(path)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -731,7 +979,11 @@ pub fn run() {
             compile_latex,
             export_diary,
             pick_export_path,
-            check_startup
+            check_startup,
+            get_storage_info,
+            pick_storage_folder,
+            change_storage_location,
+            reset_storage_location
         ])
         .run(tauri::generate_context!())
         .expect("应用启动失败");
