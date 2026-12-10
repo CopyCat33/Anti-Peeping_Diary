@@ -1,0 +1,24 @@
+[package]
+name = "private-diary"
+version = "1.0.0"
+description = "私密日记"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "private_diary_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
